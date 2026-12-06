@@ -1,0 +1,6 @@
+{
+  "name": "Info Scan",
+  "description": "Bilingual (Bangla + English) OCR for Bangladesh National ID and Birth Registration cards with one-click copy.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
