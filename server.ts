@@ -1,54 +1,21 @@
 import 'dotenv/config';
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { ScanError, parseScanRequest, scanDocumentImages } from './server/scanCore.ts';
+import { scanDocumentImages } from './server/scanService.ts';
+import type { DocumentType, ScanImageInput } from './src/types/scanner.ts';
 
-// ---- tiny in-memory per-IP rate limiter (protects the Gemini API key) ----
-const RATE_WINDOW_MS = 10 * 60 * 1000;
-const RATE_MAX_SCANS = Number(process.env.SCAN_RATE_LIMIT) || 20;
-const hits = new Map<string, number[]>();
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const recent = (hits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
-  if (recent.length >= RATE_MAX_SCANS) {
-    hits.set(ip, recent);
-    return true;
-  }
-  recent.push(now);
-  hits.set(ip, recent);
-  return false;
-}
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, times] of hits) {
-    const recent = times.filter((t) => now - t < RATE_WINDOW_MS);
-    if (recent.length === 0) hits.delete(ip);
-    else hits.set(ip, recent);
-  }
-}, 5 * 60 * 1000).unref();
-
-function securityHeaders(_req: Request, res: Response, next: NextFunction): void {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
-  next();
-}
+const ALLOWED_DOC_TYPES = new Set<DocumentType>(['auto', 'nid', 'birth_certificate']);
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   const server = http.createServer(app);
 
-  app.use(securityHeaders);
-  // Two compressed card images as base64 stay well below this limit.
+  // Support base64 front + back document images up to 16MB
   app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -56,25 +23,49 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/scan', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
     try {
-      if (isRateLimited(req.ip || 'unknown')) {
-        res.status(429).json({ error: 'Too many scans. Please wait a few minutes and try again.' });
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const images: ScanImageInput[] = rawImages
+        .filter(
+          (item: unknown): item is ScanImageInput =>
+            Boolean(item) &&
+            typeof (item as ScanImageInput).dataUrl === 'string' &&
+            ((item as ScanImageInput).side === 'front' ||
+              (item as ScanImageInput).side === 'back' ||
+              (item as ScanImageInput).side === 'enhanced')
+        )
+        .slice(0, 3);
+
+      if (images.length === 0) {
+        res.status(400).json({
+          error: 'Please upload at least one card image (Front or Back).',
+        });
         return;
       }
-      const { images, documentType } = parseScanRequest(req.body);
-      const result = await scanDocumentImages(images, documentType, {
-        apiKey: process.env.GEMINI_API_KEY,
-        model: process.env.GEMINI_MODEL,
-      });
+
+      const rawDocType = req.body?.documentType;
+      const documentType: DocumentType =
+        typeof rawDocType === 'string' && ALLOWED_DOC_TYPES.has(rawDocType as DocumentType)
+          ? (rawDocType as DocumentType)
+          : 'auto';
+
+      const result = await scanDocumentImages(images, documentType);
       res.json({ result });
     } catch (err) {
-      if (err instanceof ScanError) {
-        res.status(err.status).json({ error: err.message });
-        return;
-      }
-      console.error('Unexpected scan error:', err instanceof Error ? err.message : err);
-      res.status(500).json({ error: 'Failed to scan document. Please try again.' });
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Failed to scan document. Please try again with a clearer image.';
+      const status =
+        message.includes('GEMINI_API_KEY')
+          ? 500
+          : message.includes('Invalid image') ||
+              message.includes('Unsupported image') ||
+              message.includes('too large') ||
+              message.includes('Please provide')
+            ? 400
+            : 502;
+      res.status(status).json({ error: message });
     }
   });
 
@@ -118,25 +109,6 @@ async function startServer(): Promise<void> {
       res.sendFile(distTemplatePath);
     });
   }
-
-  // JSON error handler (body too large, malformed JSON, ...) instead of Express' HTML page
-  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (res.headersSent) {
-      next(err);
-      return;
-    }
-    const e = err as { status?: number; type?: string };
-    if (e?.type === 'entity.too.large' || e?.status === 413) {
-      res.status(413).json({ error: 'Images are too large. Please use smaller photos.' });
-      return;
-    }
-    if (e?.type === 'entity.parse.failed') {
-      res.status(400).json({ error: 'Invalid request.' });
-      return;
-    }
-    console.error('Server error:', err instanceof Error ? err.message : err);
-    res.status(500).json({ error: 'Something went wrong. Please try again.' });
-  });
 
   const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, '0.0.0.0', () => {

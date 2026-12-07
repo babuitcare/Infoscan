@@ -85,15 +85,6 @@ export function CameraModal({
     };
   }, [isOpen, facingMode, t.cameraError]);
 
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onClose]);
-
   if (!isOpen) return null;
 
   const handleCapture = () => {

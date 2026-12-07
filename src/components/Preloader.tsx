@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BrandLogo } from './BrandLogo';
 
 interface PreloaderProps {
@@ -9,8 +9,6 @@ export function Preloader({ onComplete }: PreloaderProps) {
   const [progress, setProgress] = useState(25);
   const [stageIndex, setStageIndex] = useState(0);
   const [isFading, setIsFading] = useState(false);
-  const onCompleteRef = useRef(onComplete);
-  onCompleteRef.current = onComplete;
 
   const stages = [
     'Initializing OCR Workspace',
@@ -28,7 +26,7 @@ export function Preloader({ onComplete }: PreloaderProps) {
       setStageIndex(2);
     }, 300);
     const t3 = window.setTimeout(() => setIsFading(true), 480);
-    const t4 = window.setTimeout(() => onCompleteRef.current(), 680);
+    const t4 = window.setTimeout(() => onComplete(), 680);
 
     return () => {
       window.clearTimeout(t1);
@@ -36,7 +34,7 @@ export function Preloader({ onComplete }: PreloaderProps) {
       window.clearTimeout(t3);
       window.clearTimeout(t4);
     };
-  }, []);
+  }, [onComplete]);
 
   return (
     <div

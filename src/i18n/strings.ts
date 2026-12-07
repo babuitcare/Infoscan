@@ -29,6 +29,17 @@ export const UI_STRINGS: Record<
     pasteHint: string;
     rotateRight: string;
     zoomImage: string;
+    cropImage: string;
+    autoCrop: string;
+    enhanceImage: string;
+    enhancedLabel: string;
+    cropModalTitle: string;
+    cropModalHint: string;
+    cropAspectFree: string;
+    cropAspectNid: string;
+    cropAspectDoc: string;
+    cropApply: string;
+    cropReset: string;
     replaceImage: string;
     removeImage: string;
     scanNow: string;
@@ -137,6 +148,17 @@ export const UI_STRINGS: Record<
     pasteHint: 'কিবোর্ডে Ctrl+V চেপে স্ক্রিনশট পেস্ট করতে পারেন',
     rotateRight: 'ঘোরান',
     zoomImage: 'বড় করে দেখুন',
+    cropImage: 'ক্রপ',
+    autoCrop: 'অটো ক্রপ',
+    enhanceImage: 'ক্লিয়ার বুস্ট',
+    enhancedLabel: 'বুস্ট চালু',
+    cropModalTitle: 'ছবি ক্রপ ও পরিষ্কার করুন',
+    cropModalHint: 'অটো ক্রপ ব্যবহার করুন অথবা কোনা টেনে ম্যানুয়ালি কার্ডের অংশটুকু সিলেক্ট করুন',
+    cropAspectFree: 'ফ্রি',
+    cropAspectNid: 'এনআইডি কার্ড',
+    cropAspectDoc: 'সনদ / A4',
+    cropApply: 'ক্রপ সেভ করুন',
+    cropReset: 'রিসেট',
     replaceImage: 'পরিবর্তন',
     removeImage: 'মুছুন',
     scanNow: 'স্ক্যান ও তথ্য বের করুন',
@@ -250,6 +272,17 @@ export const UI_STRINGS: Record<
     pasteHint: 'Tip: Press Ctrl+V anywhere to paste a card screenshot',
     rotateRight: 'Rotate',
     zoomImage: 'Inspect',
+    cropImage: 'Crop',
+    autoCrop: 'Auto Crop',
+    enhanceImage: 'Clarity Boost',
+    enhancedLabel: 'Boosted',
+    cropModalTitle: 'Crop & Enhance Card',
+    cropModalHint: 'Use Auto Crop to detect the card or drag corners manually to trim background',
+    cropAspectFree: 'Free',
+    cropAspectNid: 'NID Card',
+    cropAspectDoc: 'Certificate',
+    cropApply: 'Apply Crop',
+    cropReset: 'Reset',
     replaceImage: 'Replace',
     removeImage: 'Remove',
     scanNow: 'Scan & Extract Fields',

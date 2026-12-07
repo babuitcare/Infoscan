@@ -1,11 +1,13 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import {
   BookOpen,
+  CheckCircle2,
   Clock,
   ExternalLink,
   Moon,
   RotateCcw,
   ScanLine,
+  Settings,
   Sun,
   User,
   Wrench,
@@ -34,10 +36,16 @@ const ImagePreviewModal = lazy(() =>
     default: m.ImagePreviewModal,
   }))
 );
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({
+    default: m.SettingsModal,
+  }))
+);
 const ToolsView = lazy(() =>
   import('./components/ToolsView').then((m) => ({ default: m.ToolsView }))
 );
 import type {
+  AppSettings,
   DocumentType,
   DraftScanState,
   ScanHistoryItem,
@@ -45,16 +53,48 @@ import type {
   ScannedDocumentResult,
   UiLang,
 } from './types/scanner';
-import { makeThumbnailDataUrl, processImageFile } from './utils/imageUtils';
+import {
+  assessImageQuality,
+  copyToClipboard,
+  createOcrHighContrastVariant,
+  makeThumbnailDataUrl,
+  processImageFile,
+} from './utils/imageUtils';
+import { playConfirmationTone } from './utils/soundUtils';
 
 type ActiveView = 'scanner' | 'tools' | 'history' | 'guide' | 'developer';
 
 const HISTORY_STORAGE_KEY = 'porichoy_scan_history_v1';
 const DRAFT_STORAGE_KEY = 'info_scan_draft_v1';
+const SETTINGS_STORAGE_KEY = 'info_scan_settings_v1';
 const LANG_STORAGE_KEY = 'porichoy_lang_v1';
 const THEME_STORAGE_KEY = 'porichoy_theme_v1';
 const SRIJON_SOFT_URL = 'https://srijonsoft.tech/?i=1';
 const WHATSAPP_URL = 'https://wa.me/8801331352904';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  enableBackSideUpload: false,
+  autoCropOnUpload: false,
+  autoEnhanceOnUpload: false,
+  autoFormatFields: true,
+  autoSaveHistory: true,
+  autoCopyPrimaryId: false,
+  soundFeedback: true,
+};
+
+function loadStoredSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
 
 function loadStoredHistory(): ScanHistoryItem[] {
   try {
@@ -129,6 +169,9 @@ export function App() {
     useState<ScannedDocumentResult | null>(null);
   const [scanSessionId, setScanSessionId] = useState<number>(0);
 
+  const [settings, setSettings] = useState<AppSettings>(loadStoredSettings);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [history, setHistory] = useState<ScanHistoryItem[]>(loadStoredHistory);
   const [pendingDraft, setPendingDraft] = useState<DraftScanState | null>(loadStoredDraft);
   const [cameraSide, setCameraSide] = useState<'front' | 'back' | null>(null);
@@ -140,14 +183,27 @@ export function App() {
 
   const t = UI_STRINGS[lang];
 
-  // Always-current copies of state for event handlers registered once
-  const imagesRef = useRef<{ front: string | null; back: string | null }>({
-    front: null,
-    back: null,
-  });
-  imagesRef.current = { front: frontImage, back: backImage };
-  const historyRef = useRef<ScanHistoryItem[]>(history);
-  historyRef.current = history;
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  };
+
+  const updateSettings = (patch: Partial<AppSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore quota errors
+      }
+      if (patch.enableBackSideUpload === false) {
+        setBackImage(null);
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     try {
@@ -186,10 +242,14 @@ export function App() {
           e.preventDefault();
           try {
             const processed = await processImageFile(file);
-            if (!imagesRef.current.front) {
+            if (!settings.enableBackSideUpload) {
               setFrontImage(processed);
-            } else if (!imagesRef.current.back) {
-              setBackImage(processed);
+            } else {
+              setFrontImage((currFront) => {
+                if (!currFront) return processed;
+                setBackImage((currBack) => currBack || processed);
+                return currFront;
+              });
             }
           } catch (err) {
             setErrorMessage(err instanceof Error ? err.message : t.errorGeneric);
@@ -201,7 +261,7 @@ export function App() {
 
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [activeView, t.errorGeneric]);
+  }, [activeView, settings.enableBackSideUpload, t.errorGeneric]);
 
   // Idle prefetch secondary routes after initial render for instant tab switching
   useEffect(() => {
@@ -210,6 +270,7 @@ export function App() {
       void import('./components/HistoryView');
       void import('./components/GuideView');
       void import('./components/DeveloperSection');
+      void import('./components/SettingsModal');
     }, 750);
     return () => window.clearTimeout(timer);
   }, []);
@@ -279,24 +340,32 @@ export function App() {
     setActiveView('scanner');
   };
 
-  const handleScan = async () => {
+  const handleScan = async (forceEnhanced = false) => {
     const images: ScanImageInput[] = [];
     if (frontImage) images.push({ dataUrl: frontImage, side: 'front' });
-    if (backImage) images.push({ dataUrl: backImage, side: 'back' });
+    if (settings.enableBackSideUpload && backImage) {
+      images.push({ dataUrl: backImage, side: 'back' });
+    }
 
     if (images.length === 0) {
       setErrorMessage(t.errorMissingFront);
       return;
     }
 
-    if (isScanning) return;
     setIsScanning(true);
     setErrorMessage(null);
 
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 90_000);
-
     try {
+      // Automatically generate a high-contrast sharpened OCR companion view for low-quality photos
+      if (frontImage) {
+        const quality = forceEnhanced
+          ? { isLowQuality: true }
+          : await assessImageQuality(frontImage);
+        if (quality.isLowQuality) {
+          const companion = await createOcrHighContrastVariant(frontImage);
+          images.push({ dataUrl: companion, side: 'enhanced' });
+        }
+      }
       const response = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -304,25 +373,15 @@ export function App() {
           images,
           documentType,
         }),
-        signal: controller.signal,
       });
 
-      // The server (or a proxy in front of it) may answer with non-JSON on errors
-      let payload: { result?: ScannedDocumentResult; error?: string } = {};
-      try {
-        payload = (await response.json()) as typeof payload;
-      } catch {
-        payload = {};
-      }
+      const payload = (await response.json()) as {
+        result?: ScannedDocumentResult;
+        error?: string;
+      };
 
       if (!response.ok || !payload.result) {
-        const fallback =
-          response.status === 413
-            ? t.errorGeneric
-            : response.status === 429
-              ? 'Too many requests. Please wait a minute and try again.'
-              : t.errorGeneric;
-        throw new Error(payload.error || fallback);
+        throw new Error(payload.error || t.errorGeneric);
       }
 
       const scanned = payload.result;
@@ -332,60 +391,82 @@ export function App() {
       clearSavedDraft();
 
       if (scanned.detectedDocumentType !== 'unknown' && scanned.fields.length > 0) {
-        const thumb = frontImage
-          ? await makeThumbnailDataUrl(frontImage)
-          : backImage
-            ? await makeThumbnailDataUrl(backImage)
-            : '';
+        if (settings.soundFeedback) {
+          playConfirmationTone();
+        }
 
-        const newItem: ScanHistoryItem = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          scannedAt: Date.now(),
-          documentType: scanned.detectedDocumentType,
-          summaryNameBn: scanned.summaryNameBn,
-          summaryNameEn: scanned.summaryNameEn,
-          primaryIdNumber: scanned.primaryIdNumber,
-          thumbnailDataUrl: thumb,
-          result: scanned,
-        };
-        persistHistory([newItem, ...historyRef.current].slice(0, 20));
+        if (settings.autoCopyPrimaryId && scanned.primaryIdNumber) {
+          const copied = await copyToClipboard(scanned.primaryIdNumber);
+          if (copied) {
+            showToast(
+              lang === 'bn'
+                ? `নম্বর কপি হয়েছে: ${scanned.primaryIdNumber}`
+                : `Primary ID copied: ${scanned.primaryIdNumber}`
+            );
+          }
+        } else {
+          showToast(
+            lang === 'bn'
+              ? `${scanned.fields.length}টি তথ্য শনাক্ত হয়েছে`
+              : `${scanned.fields.length} fields extracted`
+          );
+        }
+
+        if (settings.autoSaveHistory) {
+          const thumb = frontImage
+            ? await makeThumbnailDataUrl(frontImage)
+            : backImage
+              ? await makeThumbnailDataUrl(backImage)
+              : '';
+
+          const newItem: ScanHistoryItem = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            scannedAt: Date.now(),
+            documentType: scanned.detectedDocumentType,
+            summaryNameBn: scanned.summaryNameBn,
+            summaryNameEn: scanned.summaryNameEn,
+            primaryIdNumber: scanned.primaryIdNumber,
+            thumbnailDataUrl: thumb,
+            result: scanned,
+          };
+          persistHistory([newItem, ...history].slice(0, 20));
+        }
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setErrorMessage('The scan took too long. Please check your connection and try again.');
-      } else {
-        setErrorMessage(err instanceof Error ? err.message : t.errorGeneric);
-      }
+      setErrorMessage(err instanceof Error ? err.message : t.errorGeneric);
     } finally {
-      window.clearTimeout(timeoutId);
       setIsScanning(false);
     }
   };
 
   const handleFieldChange = (key: string, side: 'bn' | 'en', value: string) => {
-    if (!result) return;
-    const next: ScannedDocumentResult = {
-      ...result,
-      fields: result.fields.map((f) => {
-        if (f.key !== key) return f;
-        return side === 'bn' ? { ...f, valueBn: value } : { ...f, valueEn: value };
-      }),
-    };
-    setResult(next);
-    syncDraftToStorage(next, originalResult);
+    setResult((prev) => {
+      if (!prev) return prev;
+      const next: ScannedDocumentResult = {
+        ...prev,
+        fields: prev.fields.map((f) => {
+          if (f.key !== key) return f;
+          return side === 'bn' ? { ...f, valueBn: value } : { ...f, valueEn: value };
+        }),
+      };
+      syncDraftToStorage(next, originalResult);
+      return next;
+    });
   };
 
   const handleResetField = (key: string) => {
     if (!originalResult) return;
     const orig = originalResult.fields.find((f) => f.key === key);
     if (!orig) return;
-    if (!result) return;
-    const next: ScannedDocumentResult = {
-      ...result,
-      fields: result.fields.map((f) => (f.key === key ? { ...orig } : f)),
-    };
-    setResult(next);
-    syncDraftToStorage(next, originalResult);
+    setResult((prev) => {
+      if (!prev) return prev;
+      const next: ScannedDocumentResult = {
+        ...prev,
+        fields: prev.fields.map((f) => (f.key === key ? { ...orig } : f)),
+      };
+      syncDraftToStorage(next, originalResult);
+      return next;
+    });
   };
 
   const handleRecoverDraft = () => {
@@ -484,8 +565,22 @@ export function App() {
           </nav>
         </div>
 
-        {/* Desktop Sidebar Footer Credit */}
-        <div className="border-t border-slate-100 p-5 dark:border-slate-800">
+        {/* Desktop Sidebar Footer: Settings + Srijon Soft Credit */}
+        <div className="space-y-2.5 border-t border-slate-100 p-5 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            className="flex min-h-10 w-full items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition-colors hover:border-emerald-600/40 hover:bg-emerald-50/40 hover:text-emerald-900 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <span className="flex items-center gap-2.5">
+              <Settings className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+              <span>{lang === 'bn' ? 'সিস্টেম সেটিংস' : 'System Settings'}</span>
+            </span>
+            <span className="text-[10px] font-medium text-slate-400">
+              {settings.enableBackSideUpload ? '2-Side' : 'Fast'}
+            </span>
+          </button>
+
           <a
             href={SRIJON_SOFT_URL}
             target="_blank"
@@ -523,7 +618,7 @@ export function App() {
             </span>
           </a>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setLang((prev) => (prev === 'bn' ? 'en' : 'bn'))}
@@ -538,6 +633,14 @@ export function App() {
               className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
               {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(true)}
+              aria-label={lang === 'bn' ? 'সেটিংস' : 'Settings'}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <Settings className="h-4 w-4" />
             </button>
             <button
               type="button"
@@ -630,6 +733,17 @@ export function App() {
               className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(true)}
+              aria-label={lang === 'bn' ? 'সেটিংস' : 'Settings'}
+              title={lang === 'bn' ? 'সিস্টেম সেটিংস' : 'System Settings'}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Settings className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+              <span>{lang === 'bn' ? 'সেটিংস' : 'Settings'}</span>
             </button>
           </div>
         </div>
@@ -773,10 +887,18 @@ export function App() {
                 <div className="no-print space-y-5 rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs md:p-6 lg:sticky lg:top-6 lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
                   <UploadZone
                     side="front"
-                    title={t.frontSideTitle}
+                    title={
+                      settings.enableBackSideUpload
+                        ? t.frontSideTitle
+                        : lang === 'bn'
+                          ? 'কার্ডের ছবি আপলোড করুন'
+                          : 'Document Image'
+                    }
                     hint={t.frontSideHint}
                     imageDataUrl={frontImage}
                     lang={lang}
+                    autoCropOnUpload={settings.autoCropOnUpload}
+                    autoEnhanceOnUpload={settings.autoEnhanceOnUpload}
                     onImageChange={setFrontImage}
                     onOpenCamera={(s) => setCameraSide(s)}
                     onInspectImage={(dataUrl, title) =>
@@ -785,32 +907,44 @@ export function App() {
                     onError={(msg) => setErrorMessage(msg)}
                   />
 
-                  <div className="border-t border-slate-100 pt-5 dark:border-slate-800">
-                    <UploadZone
-                      side="back"
-                      title={t.backSideTitle}
-                      hint={t.backSideHint}
-                      imageDataUrl={backImage}
-                      lang={lang}
-                      onImageChange={setBackImage}
-                      onOpenCamera={(s) => setCameraSide(s)}
-                      onInspectImage={(dataUrl, title) =>
-                        setInspectTarget({ dataUrl, title })
-                      }
-                      onError={(msg) => setErrorMessage(msg)}
-                    />
-                  </div>
+                  {settings.enableBackSideUpload && (
+                    <div className="border-t border-slate-100 pt-5 dark:border-slate-800">
+                      <UploadZone
+                        side="back"
+                        title={t.backSideTitle}
+                        hint={t.backSideHint}
+                        imageDataUrl={backImage}
+                        lang={lang}
+                        autoCropOnUpload={settings.autoCropOnUpload}
+                        autoEnhanceOnUpload={settings.autoEnhanceOnUpload}
+                        onImageChange={setBackImage}
+                        onOpenCamera={(s) => setCameraSide(s)}
+                        onInspectImage={(dataUrl, title) =>
+                          setInspectTarget({ dataUrl, title })
+                        }
+                        onError={(msg) => setErrorMessage(msg)}
+                      />
+                    </div>
+                  )}
 
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {t.pasteHint}
-                  </p>
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <span>{t.pasteHint}</span>
+                    <button
+                      type="button"
+                      onClick={() => setIsSettingsOpen(true)}
+                      className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline whitespace-nowrap shrink-0 dark:text-emerald-400"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                      <span>{lang === 'bn' ? 'সেটিংস' : 'Settings'}</span>
+                    </button>
+                  </div>
 
                   <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
                     <button
                       type="button"
-                      disabled={isScanning || (!frontImage && !backImage)}
+                      disabled={isScanning || (!frontImage && !(settings.enableBackSideUpload && backImage))}
                       onClick={() => void handleScan()}
-                      className="inline-flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+                      className="inline-flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#047857] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-all hover:from-[#022C22] hover:to-[#065F46] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
                     >
                       <ScanLine className="h-4 w-4" />
                       {isScanning ? t.scanningBtn : t.scanNow}
@@ -839,9 +973,11 @@ export function App() {
                     errorMessage={errorMessage}
                     result={result}
                     originalResult={originalResult}
+                    defaultAutoFormat={settings.autoFormatFields}
                     onFieldChange={handleFieldChange}
                     onResetField={handleResetField}
                     onOpenTools={() => setActiveView('tools')}
+                    onRetryEnhanced={() => void handleScan(true)}
                   />
                 </div>
               </div>
@@ -960,6 +1096,18 @@ export function App() {
         })}
       </nav>
 
+      {/* App Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print animate-app-view fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-emerald-700/30 bg-[#022C22] px-4 py-2 text-xs font-semibold text-white shadow-lg lg:bottom-6"
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+          <span className="whitespace-nowrap">{toastMessage}</span>
+        </div>
+      )}
+
       <Suspense fallback={null}>
         <CameraModal
           isOpen={cameraSide !== null}
@@ -977,6 +1125,39 @@ export function App() {
           title={inspectTarget?.title ?? ''}
           lang={lang}
           onClose={() => setInspectTarget(null)}
+        />
+
+        <SettingsModal
+          isOpen={isSettingsOpen}
+          lang={lang}
+          isDark={isDark}
+          settings={settings}
+          historyCount={history.length}
+          onLangChange={setLang}
+          onDarkChange={setIsDark}
+          onUpdateSettings={updateSettings}
+          onClearHistory={() => {
+            persistHistory([]);
+            showToast(lang === 'bn' ? 'ইতিহাস মুছে ফেলা হয়েছে' : 'History cleared');
+          }}
+          onResetDefaults={() => {
+            setSettings(DEFAULT_SETTINGS);
+            try {
+              localStorage.setItem(
+                SETTINGS_STORAGE_KEY,
+                JSON.stringify(DEFAULT_SETTINGS)
+              );
+            } catch {
+              // Ignore storage errors
+            }
+            setBackImage(null);
+            showToast(
+              lang === 'bn'
+                ? 'সেটিংস ডিফল্টে রিসেট হয়েছে'
+                : 'Settings reset to defaults'
+            );
+          }}
+          onClose={() => setIsSettingsOpen(false)}
         />
       </Suspense>
     </div>

@@ -40,7 +40,7 @@ export interface ScannedDocumentResult {
 
 export interface ScanImageInput {
   dataUrl: string;
-  side: 'front' | 'back';
+  side: 'front' | 'back' | 'enhanced';
 }
 
 export interface ScanHistoryItem {
@@ -58,5 +58,15 @@ export interface DraftScanState {
   savedAt: number;
   result: ScannedDocumentResult;
   originalResult: ScannedDocumentResult;
+}
+
+export interface AppSettings {
+  enableBackSideUpload: boolean;
+  autoCropOnUpload: boolean;
+  autoEnhanceOnUpload: boolean;
+  autoFormatFields: boolean;
+  autoSaveHistory: boolean;
+  autoCopyPrimaryId: boolean;
+  soundFeedback: boolean;
 }
 

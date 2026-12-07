@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -8,8 +8,11 @@ import {
   FileJson,
   FileText,
   Printer,
+  RefreshCw,
   Search,
   Share2,
+  Sparkles,
+  UserCheck,
   Wrench,
 } from 'lucide-react';
 import { UI_STRINGS } from '../i18n/strings';
@@ -19,7 +22,12 @@ import {
   formatFieldsAsText,
   formatFieldsAsVcard,
 } from '../utils/imageUtils';
-import { formatExtractedField, formatIdNumber } from '../utils/fieldFormatter';
+import {
+  formatExtractedField,
+  formatIdNumber,
+  toBanglaDigits,
+  toEnglishDigits,
+} from '../utils/fieldFormatter';
 import type {
   ExtractedField,
   FieldCategory,
@@ -37,9 +45,80 @@ interface ResultsPanelProps {
   onFieldChange: (key: string, side: 'bn' | 'en', value: string) => void;
   onResetField: (key: string) => void;
   onOpenTools?: () => void;
+  onRetryEnhanced?: () => void;
+  defaultAutoFormat?: boolean;
 }
 
 type CategoryTab = 'all' | FieldCategory;
+
+function computeSmartInsights(
+  result: ScannedDocumentResult | null,
+  formattedFields: ExtractedField[]
+): {
+  birthYear: string | null;
+  ageYears: number | null;
+  ageMonths: number | null;
+  pin17: string | null;
+  confidencePct: number | null;
+} {
+  if (!result) {
+    return {
+      birthYear: null,
+      ageYears: null,
+      ageMonths: null,
+      pin17: null,
+      confidencePct: null,
+    };
+  }
+
+  let birthYear: string | null = null;
+  let ageYears: number | null = null;
+  let ageMonths: number | null = null;
+
+  const dobField = formattedFields.find((f) => f.key === 'date_of_birth');
+  const rawDob = toEnglishDigits(dobField?.valueEn || dobField?.valueBn || '').trim();
+  const dmyMatch = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(rawDob);
+  const yearFallback = /\b(19\d{2}|20\d{2})\b/.exec(rawDob);
+
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const month = Number(dmyMatch[2]);
+    const year = Number(dmyMatch[3]);
+    birthYear = String(year);
+    const dob = new Date(year, month - 1, day);
+    const now = new Date();
+    if (!Number.isNaN(dob.getTime()) && dob <= now) {
+      let y = now.getFullYear() - dob.getFullYear();
+      let m = now.getMonth() - dob.getMonth();
+      if (now.getDate() < dob.getDate()) m -= 1;
+      if (m < 0) {
+        y -= 1;
+        m += 12;
+      }
+      if (y >= 0 && y < 140) {
+        ageYears = y;
+        ageMonths = m;
+      }
+    }
+  } else if (yearFallback) {
+    birthYear = yearFallback[1];
+  }
+
+  const rawId = toEnglishDigits(result.primaryIdNumber || '').replace(/\D/g, '');
+  const pin17 = rawId.length === 13 && birthYear ? `${birthYear}${rawId}` : null;
+
+  let confidencePct: number | null = null;
+  if (result.fields.length > 0) {
+    const score = result.fields.reduce((acc, f) => {
+      if (f.confidence === 'high') return acc + 100;
+      if (f.confidence === 'low') return acc + 55;
+      return acc + 82;
+    }, 0);
+    confidencePct = Math.round(score / result.fields.length);
+  }
+
+  return { birthYear, ageYears, ageMonths, pin17, confidencePct };
+}
 
 export function ResultsPanel({
   lang,
@@ -50,6 +129,8 @@ export function ResultsPanel({
   onFieldChange,
   onResetField,
   onOpenTools,
+  onRetryEnhanced,
+  defaultAutoFormat = true,
 }: ResultsPanelProps) {
   const t = UI_STRINGS[lang];
   const [categoryTab, setCategoryTab] = useState<CategoryTab>('all');
@@ -57,10 +138,14 @@ export function ResultsPanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedKeys, setCopiedKeys] = useState<Set<string>>(() => new Set());
   const [bulkStatus, setBulkStatus] = useState<
-    'text' | 'json' | 'shared' | 'share-copied' | null
+    'text' | 'json' | 'biodata' | 'pin' | 'shared' | 'share-copied' | null
   >(null);
   const [idCopied, setIdCopied] = useState(false);
-  const [autoFormat, setAutoFormat] = useState(true);
+  const [autoFormat, setAutoFormat] = useState(defaultAutoFormat);
+
+  useEffect(() => {
+    setAutoFormat(defaultAutoFormat);
+  }, [defaultAutoFormat]);
 
   const originalByKey = useMemo(() => {
     const map = new Map<string, ExtractedField>();
@@ -181,7 +266,7 @@ export function ResultsPanel({
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    URL.revokeObjectURL(url);
   };
 
   const handleDownloadVcard = () => {
@@ -198,7 +283,7 @@ export function ResultsPanel({
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    URL.revokeObjectURL(url);
   };
 
   const handlePrint = () => {
@@ -240,6 +325,49 @@ export function ResultsPanel({
     }
   };
 
+  const smartInsights = useMemo(
+    () => computeSmartInsights(result, formattedFields),
+    [result, formattedFields]
+  );
+
+  const handleCopyBiodata = async () => {
+    if (!result) return;
+    const findField = (key: string) =>
+      formattedFields.find((f) => f.key === key);
+    const name = findField('full_name');
+    const father = findField('father_name');
+    const mother = findField('mother_name');
+    const dob = findField('date_of_birth');
+    const addr = findField('address_full');
+
+    const lines = [
+      name
+        ? `${lang === 'bn' ? 'নাম' : 'Name'}: ${[name.valueBn, name.valueEn].filter(Boolean).join(' / ')}`
+        : '',
+      displayPrimaryId
+        ? `${lang === 'bn' ? 'পরিচয় নম্বর' : 'ID No'}: ${displayPrimaryId}`
+        : '',
+      dob
+        ? `${lang === 'bn' ? 'জন্ম তারিখ' : 'DOB'}: ${lang === 'bn' ? dob.valueBn || dob.valueEn : dob.valueEn || dob.valueBn}`
+        : '',
+      father
+        ? `${lang === 'bn' ? 'পিতা' : 'Father'}: ${lang === 'bn' ? father.valueBn || father.valueEn : father.valueEn || father.valueBn}`
+        : '',
+      mother
+        ? `${lang === 'bn' ? 'মাতা' : 'Mother'}: ${lang === 'bn' ? mother.valueBn || mother.valueEn : mother.valueEn || mother.valueBn}`
+        : '',
+      addr
+        ? `${lang === 'bn' ? 'ঠিকানা' : 'Address'}: ${lang === 'bn' ? addr.valueBn || addr.valueEn : addr.valueEn || addr.valueBn}`
+        : '',
+    ].filter(Boolean);
+
+    const ok = await copyToClipboard(lines.join('\n'));
+    if (ok) {
+      setBulkStatus('biodata');
+      window.setTimeout(() => setBulkStatus(null), 1800);
+    }
+  };
+
   if (isScanning) {
     return (
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
@@ -269,11 +397,27 @@ export function ResultsPanel({
       <section className="rounded-xl border border-rose-200 bg-rose-50/70 p-6 dark:border-rose-900/60 dark:bg-rose-950/20">
         <div className="flex items-start gap-3">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" />
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-rose-900 dark:text-rose-200">
-              {lang === 'bn' ? 'স্ক্যান সম্পন্ন হয়নি' : 'Scan Error'}
-            </h2>
-            <p className="text-sm text-rose-800 dark:text-rose-300">{errorMessage}</p>
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-rose-900 dark:text-rose-200">
+                {lang === 'bn' ? 'স্ক্যান সম্পন্ন হয়নি' : 'Scan Error'}
+              </h2>
+              <p className="text-sm text-rose-800 dark:text-rose-300">{errorMessage}</p>
+            </div>
+            {onRetryEnhanced && (
+              <button
+                type="button"
+                onClick={onRetryEnhanced}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-800"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>
+                  {lang === 'bn'
+                    ? 'ক্লিয়ার বুস্ট দিয়ে আবার চেষ্টা করুন'
+                    : 'Boost Contrast & Retry Scan'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -313,19 +457,35 @@ export function ResultsPanel({
       <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-6 dark:border-amber-900/60 dark:bg-amber-950/20">
         <div className="flex items-start gap-3">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
-          <div className="space-y-2">
-            <h2 className="text-base font-semibold text-amber-950 dark:text-amber-200">
-              {t.unknownDocTitle}
-            </h2>
-            <p className="text-sm text-amber-900 dark:text-amber-300">
-              {t.unknownDocDesc}
-            </p>
-            {result.warnings.length > 0 && (
-              <ul className="list-disc space-y-1 pl-5 text-xs text-amber-800 dark:text-amber-300">
-                {result.warnings.map((w, idx) => (
-                  <li key={idx}>{w}</li>
-                ))}
-              </ul>
+          <div className="space-y-3">
+            <div className="space-y-2">
+              <h2 className="text-base font-semibold text-amber-950 dark:text-amber-200">
+                {t.unknownDocTitle}
+              </h2>
+              <p className="text-sm text-amber-900 dark:text-amber-300">
+                {t.unknownDocDesc}
+              </p>
+              {result.warnings.length > 0 && (
+                <ul className="list-disc space-y-1 pl-5 text-xs text-amber-800 dark:text-amber-300">
+                  {result.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            {onRetryEnhanced && (
+              <button
+                type="button"
+                onClick={onRetryEnhanced}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-800"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>
+                  {lang === 'bn'
+                    ? 'লো-কোয়ালিটি বুস্ট দিয়ে পুনরায় স্ক্যান করুন'
+                    : 'Re-Scan with High-Contrast Boost'}
+                </span>
+              </button>
             )}
           </div>
         </div>
@@ -413,6 +573,73 @@ export function ResultsPanel({
             </div>
           )}
         </div>
+
+        {/* Smart Summary Insights Strip (Age, 17-Digit PIN, Confidence %) */}
+        {(smartInsights.ageYears !== null ||
+          smartInsights.pin17 ||
+          smartInsights.confidencePct !== null) && (
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
+            {smartInsights.ageYears !== null && (
+              <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <span className="text-slate-400 dark:text-slate-500">
+                  {lang === 'bn' ? 'বয়স:' : 'Age:'}
+                </span>
+                <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
+                  {lang === 'bn'
+                    ? `${toBanglaDigits(String(smartInsights.ageYears))} বছর ${toBanglaDigits(String(smartInsights.ageMonths ?? 0))} মাস`
+                    : `${smartInsights.ageYears}y ${smartInsights.ageMonths ?? 0}m`}
+                </span>
+              </div>
+            )}
+
+            {smartInsights.confidencePct !== null && (
+              <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <span className="text-slate-400 dark:text-slate-500">
+                  {lang === 'bn' ? 'ওসিআর নিশ্চয়তা:' : 'OCR Confidence:'}
+                </span>
+                <span className="font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-400">
+                  {lang === 'bn'
+                    ? `${toBanglaDigits(String(smartInsights.confidencePct))}%`
+                    : `${smartInsights.confidencePct}%`}
+                </span>
+              </div>
+            )}
+
+            {smartInsights.pin17 && (
+              <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                <span className="text-slate-400 dark:text-slate-500">
+                  {lang === 'bn' ? '১৭-ডিজিট পিন:' : '17-Digit PIN:'}
+                </span>
+                <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
+                  {smartInsights.pin17}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(smartInsights.pin17!);
+                    if (ok) {
+                      setBulkStatus('pin');
+                      window.setTimeout(() => setBulkStatus(null), 1600);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-50 dark:border-slate-700 dark:bg-slate-800 dark:text-emerald-400"
+                >
+                  {bulkStatus === 'pin' ? (
+                    <>
+                      <Check className="h-3 w-3" />
+                      <span>{t.copied}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>{t.copy}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {result.warnings.length > 0 && (
           <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-300">
@@ -510,6 +737,22 @@ export function ResultsPanel({
             >
               {autoFormat && <Check className="h-3.5 w-3.5" />}
               {t.autoFormatLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyBiodata()}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100/80 whitespace-nowrap shrink-0 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-950"
+            >
+              {bulkStatus === 'biodata' ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <UserCheck className="h-3.5 w-3.5" />
+              )}
+              {bulkStatus === 'biodata'
+                ? t.copied
+                : lang === 'bn'
+                  ? 'সংক্ষিপ্ত তথ্য'
+                  : 'Biodata'}
             </button>
             <button
               type="button"

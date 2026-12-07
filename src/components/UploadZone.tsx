@@ -1,8 +1,26 @@
-import { useRef, useState } from 'react';
-import { Camera, RotateCw, Trash2, Upload, ZoomIn } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Crop,
+  RotateCw,
+  Scan,
+  Sparkles,
+  Trash2,
+  Upload,
+  ZoomIn,
+} from 'lucide-react';
 import { UI_STRINGS } from '../i18n/strings';
-import { processImageFile, rotateImageDataUrl } from '../utils/imageUtils';
+import {
+  assessImageQuality,
+  cropImageDataUrl,
+  detectDocumentBounds,
+  enhanceLowQualityImage,
+  processImageFile,
+  rotateImageDataUrl,
+  type ImageQualityReport,
+} from '../utils/imageUtils';
 import type { UiLang } from '../types/scanner';
+import { ImageCropModal } from './ImageCropModal';
 
 interface UploadZoneProps {
   side: 'front' | 'back';
@@ -14,6 +32,8 @@ interface UploadZoneProps {
   onOpenCamera: (side: 'front' | 'back') => void;
   onInspectImage?: (dataUrl: string, title: string) => void;
   onError: (message: string) => void;
+  autoCropOnUpload?: boolean;
+  autoEnhanceOnUpload?: boolean;
 }
 
 export function UploadZone({
@@ -26,17 +46,57 @@ export function UploadZone({
   onOpenCamera,
   onInspectImage,
   onError,
+  autoCropOnUpload = false,
+  autoEnhanceOnUpload = false,
 }: UploadZoneProps) {
   const t = UI_STRINGS[lang];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
+  const [isCropOpen, setIsCropOpen] = useState(false);
+  const [isEnhanced, setIsEnhanced] = useState(false);
+  const [preEnhanceUrl, setPreEnhanceUrl] = useState<string | null>(null);
+  const [qualityReport, setQualityReport] = useState<ImageQualityReport | null>(null);
+
+  useEffect(() => {
+    if (!imageDataUrl) {
+      setIsEnhanced(false);
+      setPreEnhanceUrl(null);
+      setQualityReport(null);
+      return;
+    }
+    let cancelled = false;
+    void assessImageQuality(imageDataUrl).then((rep) => {
+      if (!cancelled) setQualityReport(rep);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageDataUrl]);
 
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
     setIsBusy(true);
     try {
-      const processed = await processImageFile(file);
+      let processed = await processImageFile(file);
+      let appliedEnhance = false;
+      let rawBeforeEnhance: string | null = null;
+
+      if (autoCropOnUpload) {
+        rawBeforeEnhance = processed;
+        const bounds = await detectDocumentBounds(processed);
+        processed = await cropImageDataUrl(processed, bounds, {
+          enhance: autoEnhanceOnUpload,
+        });
+        appliedEnhance = autoEnhanceOnUpload;
+      } else if (autoEnhanceOnUpload) {
+        rawBeforeEnhance = processed;
+        processed = await enhanceLowQualityImage(processed);
+        appliedEnhance = true;
+      }
+
+      setIsEnhanced(appliedEnhance);
+      setPreEnhanceUrl(rawBeforeEnhance);
       onImageChange(processed);
     } catch (err) {
       onError(err instanceof Error ? err.message : t.errorGeneric);
@@ -50,7 +110,49 @@ export function UploadZone({
     setIsBusy(true);
     try {
       const rotated = await rotateImageDataUrl(imageDataUrl, 90);
+      setIsEnhanced(false);
+      setPreEnhanceUrl(null);
       onImageChange(rotated);
+    } catch {
+      onError(t.errorGeneric);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleQuickAutoCrop = async () => {
+    if (!imageDataUrl) return;
+    setIsBusy(true);
+    try {
+      const bounds = await detectDocumentBounds(imageDataUrl);
+      const cropped = await cropImageDataUrl(imageDataUrl, bounds, {
+        enhance: true,
+      });
+      setPreEnhanceUrl(imageDataUrl);
+      setIsEnhanced(true);
+      onImageChange(cropped);
+    } catch {
+      onError(t.errorGeneric);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleToggleEnhance = async () => {
+    if (!imageDataUrl) return;
+    if (isEnhanced && preEnhanceUrl) {
+      onImageChange(preEnhanceUrl);
+      setPreEnhanceUrl(null);
+      setIsEnhanced(false);
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      const enhanced = await enhanceLowQualityImage(imageDataUrl);
+      setPreEnhanceUrl(imageDataUrl);
+      setIsEnhanced(true);
+      onImageChange(enhanced);
     } catch {
       onError(t.errorGeneric);
     } finally {
@@ -89,49 +191,105 @@ export function UploadZone({
               onClick={() => onInspectImage?.(imageDataUrl, title)}
               className="h-full w-full cursor-zoom-in object-contain p-2"
             />
+            {isBusy && (
+              <div className="absolute inset-0 flex items-center justify-center bg-slate-950/35 backdrop-blur-[1px]">
+                <div className="h-6 w-6 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+              </div>
+            )}
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-3 py-2.5 dark:border-slate-800">
-            <div className="flex items-center gap-2">
+
+          {qualityReport?.isLowQuality && (
+            <div className="flex items-center gap-2 border-t border-amber-200/80 bg-amber-50/70 px-3 py-1.5 text-[11px] font-medium text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                {lang === 'bn' ? qualityReport.reasonBn : qualityReport.reasonEn}
+              </span>
+            </div>
+          )}
+
+          <div className="space-y-2 border-t border-slate-200 px-3 py-2.5 dark:border-slate-800">
+            {/* Primary Smart Crop & Low-Quality Enhance Row */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={handleRotate}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                onClick={() => void handleQuickAutoCrop()}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-2.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
               >
-                <RotateCw className="h-3.5 w-3.5" />
-                {t.rotateRight}
+                <Scan className="h-3.5 w-3.5" />
+                {t.autoCrop}
               </button>
-              {onInspectImage && (
-                <button
-                  type="button"
-                  onClick={() => onInspectImage(imageDataUrl, title)}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                >
-                  <ZoomIn className="h-3.5 w-3.5" />
-                  {t.zoomImage}
-                </button>
-              )}
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setIsCropOpen(true)}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800 transition-colors hover:border-emerald-600/40 hover:bg-emerald-50/60 hover:text-emerald-900 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <Crop className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                {t.cropImage}
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleToggleEnhance()}
+                aria-pressed={isEnhanced}
+                className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 ${
+                  isEnhanced
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {isEnhanced ? t.enhancedLabel : t.enhanceImage}
+              </button>
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                {t.replaceImage}
-              </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => onImageChange(null)}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600 dark:border-rose-900/60 dark:bg-slate-800 dark:text-rose-400 dark:hover:bg-rose-950/40"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                {t.removeImage}
-              </button>
+            {/* Secondary Image Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleRotate}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  {t.rotateRight}
+                </button>
+                {onInspectImage && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectImage(imageDataUrl, title)}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                    {t.zoomImage}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {t.replaceImage}
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onImageChange(null)}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600 dark:border-rose-900/60 dark:bg-slate-800 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t.removeImage}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -194,6 +352,19 @@ export function UploadZone({
           </div>
         </div>
       )}
+
+      <ImageCropModal
+        isOpen={isCropOpen}
+        imageDataUrl={imageDataUrl}
+        title={title}
+        lang={lang}
+        onApply={(croppedUrl, enhanced) => {
+          setPreEnhanceUrl(imageDataUrl);
+          setIsEnhanced(enhanced);
+          onImageChange(croppedUrl);
+        }}
+        onClose={() => setIsCropOpen(false)}
+      />
     </div>
   );
 }
